@@ -1,184 +1,175 @@
-[![Sports Odds Aggregation Engine by Orbistats](assets/banner.png)](https://orbistats.com/)
+[![Sports Data Consistency Engine by Orbistats](assets/banner.png)](https://orbistats.com/)
 
-# Sports Odds Aggregation Engine
+# Sports Data Consistency Engine
 
-**Turn odds from several sources into one clean, comparable and trustworthy market view.**
+**Keep live scores and odds correct when feeds repeat, arrive late, break or restart.**
 
-A reference implementation for multi-source odds aggregation: best price, consensus price, bookmaker margin, implied probability, stale-quote expiry, market suspension and outlier detection. Python standard library only, maintained by [Orbistats](https://orbistats.com/).
+A reference implementation of state reconciliation for real-time sports data: idempotent processing, stale-update protection, atomic cursor checkpoints and market-state safety. Built with Python's standard library and SQLite, and maintained by [Orbistats](https://orbistats.com/).
 
-[Quickstart](#quickstart) · [Architecture](#architecture) · [Odds maths](#odds-maths) · [Using feed messages](#using-feed-messages) · [About Orbistats](#about-orbistats)
+[Quickstart](#quickstart) · [Architecture](#architecture) · [Consistency rules](#consistency-rules) · [Connect a live feed](#connect-a-live-feed) · [About Orbistats](#about-orbistats)
 
 ---
 
 ## Table of contents
 
-1. [What is odds aggregation](#what-is-odds-aggregation)
-2. [Why it is hard](#why-it-is-hard)
-3. [Core concepts](#core-concepts)
-4. [Architecture](#architecture)
-5. [Odds maths](#odds-maths)
-6. [Aggregation rules](#aggregation-rules)
-7. [Quickstart](#quickstart)
-8. [Using feed messages](#using-feed-messages)
+1. [Why consistency matters](#why-consistency-matters)
+2. [Core concepts](#core-concepts)
+3. [Architecture](#architecture)
+4. [Consistency rules](#consistency-rules)
+5. [Failure scenarios](#failure-scenarios)
+6. [Quickstart](#quickstart)
+7. [Connect a live feed](#connect-a-live-feed)
+8. [Data model](#data-model)
 9. [Production guidance](#production-guidance)
 10. [Limitations](#limitations)
 11. [Roadmap](#roadmap)
 12. [About Orbistats](#about-orbistats)
 
-## What is odds aggregation
+## Why consistency matters
 
-Different bookmakers price the same outcome differently and update at different speeds. An aggregation engine collects those quotes, lines them up so that like is compared with like, and answers practical questions:
+A sports application is a chain of copies: provider, feed, your consumer, your database, your cache, your user's screen. Each link can drift from the one before it.
 
-- Which source offers the highest price right now?
-- What is the typical (consensus) price?
-- How much margin is built into each book?
-- Which quotes are old, suspended or unusual?
-
-Odds comparison sites, trading dashboards, research tools and media products all rest on this layer.
-
-## Why it is hard
-
-| Problem | Risk if ignored |
+| What goes wrong | What the user sees |
 |---|---|
-| Sources name markets and outcomes differently | Unrelated prices get compared |
-| Lines differ (over 2.5 and over 3.5) | False "best price" |
-| One source stops updating | An old price looks like the best one |
-| A market is suspended | A price nobody offers stays on screen |
-| Updates arrive out of order | Prices move backwards |
-| Floating point arithmetic | Rounding drift |
-| A source publishes a wrong price | It dominates the best-price column |
+| The same message is processed twice | Duplicate goal alerts, inflated totals |
+| An older update arrives after a newer one | The score goes backwards |
+| The service crashes after saving the cursor but before saving data | Events silently disappear |
+| An odds-only message overwrites the whole record | The score vanishes |
+| A suspended market keeps its last price | Users act on a price that is no longer offered |
+| One malformed payload stops the loop | Every match freezes |
 
-The highest number is often the one that deserves the most suspicion.
+A successful HTTP response does not mean your state is right. Consistency is a property you have to design and test.
 
 ## Core concepts
 
-**Decimal odds.** The total return per unit staked, including the stake. 2.50 returns 2.50 for every 1.
+**Idempotency.** Processing a message once or ten times produces the same state. This lets you retry freely.
 
-**Implied probability.** `1 / odds`. Odds of 2.50 imply 40%.
+**At-least-once delivery.** Most recoverable pipelines can deliver a message again after a failure. Instead of chasing perfect delivery, make repeats harmless.
 
-**Overround (margin).** The amount by which implied probabilities of all outcomes exceed 100%.
+**Cursor checkpoint.** A marker of how far you have read. It is safe only if it moves together with the data it describes.
 
-**Consensus price.** The median across sources. It resists a single extreme quote better than the average.
+**Stale update.** A message older than the state you already hold. Applying it rewrites history.
 
-**Fair probability.** Implied probability with the margin removed. It is an estimate, and the method chosen changes the answer.
+**Correction.** A newer message that legitimately lowers a value, for example a disallowed goal. A consistency engine must not reject it just because the number went down.
 
-**Stale quote.** A price not refreshed within the allowed age.
+**Quarantine.** A holding area for messages that cannot be applied safely, so they can be inspected without blocking the rest.
 
-**Line.** The threshold or handicap attached to a market. Only matching lines are comparable.
+**Eventual consistency.** Copies may differ for a moment but converge once all messages are processed. Your job is to make sure they converge on the right answer.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    A[Source A] --> N[Adapter and normalisation]
-    B[Source B] --> N
-    C[Source C] --> N
-    N --> V{Valid and in order?}
-    V -- no --> R[Reject]
-    V -- yes --> S[(Latest quote per source)]
-    S --> F{Fresh and open?}
-    F -- yes --> G[Best, consensus, margin, fair, outliers]
-    F -- no --> X[Excluded]
-    G --> O[Your API, dashboard or alerts]
+    A[Feed API] --> B[Poller with backoff]
+    B --> C{Valid?}
+    C -- no --> Q[(Quarantine)]
+    C -- yes --> D{Seen before?}
+    D -- yes --> X[Skip]
+    D -- no --> E{Older than state?}
+    E -- yes --> Y[Ignore]
+    E -- no --> F[Merge score and markets]
+    F --> G[(State, fingerprints, cursor)]
+    F -- score decreased --> H[(Anomaly log)]
 ```
 
-Each source keeps its own latest quote. Aggregates are calculated on read, so an expired or suspended price can never linger inside a cached "best" value.
+Everything produced by one batch, including the new cursor, is committed in **one database transaction**. A crash leaves you either before the batch or after it, never halfway.
 
-## Odds maths
-
-For a three-way market priced 2.10 / 3.40 / 3.60:
-
-| Outcome | Odds | Implied probability |
-|---|---|---|
-| Home | 2.10 | 47.62% |
-| Draw | 3.40 | 29.41% |
-| Away | 3.60 | 27.78% |
-
-```text
-overround        = 47.62 + 29.41 + 27.78 - 100 = 4.81%
-fair probability = implied / sum of implied      (proportional method)
-fair Home        = 47.62 / 104.81 = 45.43%
-```
-
-If the best prices across sources produce a sum **below** 100%, the engine reports a negative `best_book_sum`. Treat this first as a data-quality warning: it is frequently caused by a delayed quote or mismatched markets. It is not a promise of profit.
-
-## Aggregation rules
+## Consistency rules
 
 | Rule | Behaviour |
 |---|---|
-| Comparison key | Event, market name and line |
-| Latest wins | Older updates from the same source are rejected |
-| Expiry | Quotes older than `max_age` seconds are excluded (default 30) |
-| Suspension | A closed quote removes that source from the view |
-| Validation | Odds must be finite and greater than 1 |
-| Margin | Only for sources quoting exactly the expected outcomes |
-| Fair probability | Only when every expected outcome has a price |
-| Best-price ties | First source name alphabetically |
-| Outliers | With 3+ sources, over 15% from the median is flagged, not removed |
+| Identity | State is keyed by `orbistatsId` and `dataType` |
+| Deduplication | SHA-256 fingerprint of the canonical JSON message |
+| Ordering | A message with an older `createdAt` does not change state |
+| Same timestamp | Applied in arrival order |
+| Partial updates | A message without a score object keeps the stored score |
+| Closed markets | All stored prices for that market are cleared |
+| Prices | Parsed with `Decimal`, never binary floating point |
+| Corrections | Applied, and recorded in the anomaly log |
+| Invalid input | Quarantined; the batch continues |
+| Checkpoint | Cursor commits with the data |
+
+## Failure scenarios
+
+**Crash mid-batch.** The transaction rolls back and the old cursor is still in place, so the batch is fetched again.
+
+**Network timeout.** The poller retries with exponential backoff, capped at 60 seconds. The cursor does not move.
+
+**Redelivery or replay.** Fingerprints match, so nothing is applied twice.
+
+**Rejected credentials.** A 401 or 403 stops the process instead of retrying an invalid key forever.
+
+**Silent gap.** This project does **not** claim to detect missing messages. That needs a sequence number or snapshot contract from the source. Treat a cursor as a position marker, not as proof of completeness.
 
 ## Quickstart
 
 Requires Python 3.10 or newer. No third-party packages.
 
 ```bash
-git clone https://github.com/orbistats/sports-odds-aggregation-engine.git
-cd sports-odds-aggregation-engine
+git clone https://github.com/orbistats/sports-data-consistency-engine.git
+cd sports-data-consistency-engine
 python demo.py
 python -m unittest discover -s tests -v
 ```
 
-Output with **synthetic** data (`book-c` is deliberately stale):
+The demo delivers five **synthetic** messages (including a duplicate, a late update and a broken one), then delivers the same batch again:
 
 ```text
-fresh sources: book-a, book-b
-best home : 2.10 (book-a), fair 46.2%
-best draw : 3.50 (book-b), fair 27.8%
-best away : 3.75 (book-b), fair 26.1%
-margin book-a: 4.81%
-margin book-b: 4.02%
-best-price margin: 2.86%
+first delivery : {'applied': 2, 'duplicate': 1, 'stale': 1, 'quarantined': 1}
+redelivery     : {'applied': 0, 'duplicate': 4, 'stale': 0, 'quarantined': 1}
+final score    : [1, 0]
+saved cursor   : 105
 ```
 
-## Using feed messages
+## Connect a live feed
 
-`ingest_message()` reads the `markets[].bets[]` shape shown in the [Orbistats quickstart guide](https://docs.orbistats.com/getting-started/quickstart.html):
+The client uses the request shape in the [Orbistats quickstart guide](https://docs.orbistats.com/getting-started/quickstart.html): `GET /api/customer/provider-data` with `limit`, `since` and the `X-Customer-Key` header.
 
-```python
-import time
-from odds_engine.engine import Aggregator, ingest_message
-
-engine = Aggregator(max_age=30)
-rejected = ingest_message(engine, "source-label", message, time.time())
+```bash
+export ORBISTATS_BASE_URL="YOUR_BASE_URL"   # issued with your account
+export ORBISTATS_KEY="YOUR_CUSTOMER_KEY"    # keep it server-side
+PYTHONPATH=src python -m consistency_engine.client
 ```
 
-Run it with `src` on your `PYTHONPATH`. You supply the source label yourself, because this project does not assume which message field identifies a bookmaker. Fetch with your `X-Customer-Key` from a server, never from browser code. See the [API reference](https://docs.orbistats.com/api-reference/) and [request access](https://orbistats.com/request-access.html).
+Need a key? [Request Orbistats API access](https://orbistats.com/request-access.html). Field definitions are in the [API reference](https://docs.orbistats.com/api-reference/).
+
+> The tests and demo use synthetic data. Run the client against your own account and confirm message shapes before relying on it.
+
+## Data model
+
+| Table | Purpose |
+|---|---|
+| `state` | Current score and market prices per event and data type |
+| `seen` | Fingerprints of processed messages |
+| `checkpoint` | Last committed cursor |
+| `quarantine` | Rejected payloads with the reason |
+| `anomaly` | Score decreases for review |
+
+Quarantined payloads can contain licensed data. Restrict access and set a retention period.
 
 ## Production guidance
 
-- Maintain explicit mapping tables for market and outcome names. Do not rely on fuzzy matching.
-- Set `max_age` per sport and per phase. In-play needs a much shorter window than pre-match.
-- Expire on the source's own timestamp once you have confirmed its time zone, so replayed data does not look fresh.
-- Persist quote history if you need line-movement analysis.
-- Alert when the number of fresh sources falls.
-- Confirm that your licences permit combining and displaying each source's odds.
+- Move to PostgreSQL when you need several writers, and partition work by event ID.
+- Expire old fingerprints only after confirming how far back your source can redeliver.
+- Alert on quarantine growth, anomaly rate and the age of the last applied message.
+- Block prices that are stale as well as closed. A quiet feed can leave an old price looking valid.
+- If you publish events downstream, use a transactional outbox.
 
 ## Limitations
 
-- In memory and single-threaded; state is lost on restart.
-- Each update must contain a source's complete set of outcomes for a market and line.
-- Handicap markets where the two sides carry opposite line strings need a mapping step before aggregation.
-- Exchange commission, liquidity and stake limits are not modelled.
-- Not tested against a live account. The adapter is built from the published example.
-
-This software is for data engineering and analysis. It does not place bets or give betting advice. Follow the laws and licensing rules that apply to you, and use it responsibly.
+- Single process, single writer.
+- No message ID is assumed. Two byte-identical messages count as one, even in the rare case where a value changes and changes back within one second.
+- Market merging assumes each listed market is sent with its complete set of bets. Verify this for your feed.
+- Timestamps are compared as received. Confirm the time zone and daylight-saving behaviour with your provider.
+- The poller does not handle WebSocket streaming.
 
 ## Roadmap
 
-- [ ] Market and outcome mapping registry
-- [ ] Line-movement history and alerts
-- [ ] Alternative margin-removal methods
-- [ ] Redis or PostgreSQL storage
-- [ ] WebSocket ingestion
+- [ ] WebSocket consumer with REST catch-up
+- [ ] PostgreSQL storage backend
+- [ ] Metrics export
+- [ ] Rebuild-and-compare reconciliation from an archived message log
+- [ ] .NET and TypeScript ports
 
 ---
 
@@ -213,4 +204,3 @@ Issues and pull requests are welcome. Add a test for every behaviour change, and
 ## License
 
 Code is released under the [MIT License](LICENSE). The licence does not grant rights to Orbistats data or trademarks; see [data licensing](https://orbistats.com/data-licensing.html).
-

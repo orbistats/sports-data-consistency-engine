@@ -1,74 +1,83 @@
+import json
 import os
 import sys
+import tempfile
 import unittest
-from decimal import Decimal
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
-from odds_engine.engine import Aggregator, ingest_message
-
-OUT = ["Home", "Away"]
+from consistency_engine.engine import Engine
 
 
-def view(a, now=10):
-    return a.view(1, "Winner", "", OUT, now)
+def msg(at, score="", markets=None, event=1, kind="demo"):
+    data = {"orbistatsId": event, "dataType": kind, "score": score}
+    if markets is not None:
+        data["markets"] = markets
+    return {"createdAt": f"07.12.2026, {at}", "data": data}
 
 
-class Tests(unittest.TestCase):
-    def setUp(self):
-        self.a = Aggregator(max_age=30)
+def score(home, away):
+    return {"totalHomeScore": home, "totalAwayScore": away}
 
-    def put(self, source, home, away, at=1, **kw):
-        return self.a.update(source, 1, "Winner", "", {"Home": home, "Away": away}, at, **kw)
 
-    def test_best_price_across_sources(self):
-        self.put("a", "1.90", "1.95")
-        self.put("b", "2.00", "1.85")
-        best = view(self.a)["best"]
-        self.assertEqual(best["home"], (Decimal("2.00"), "b"))
-        self.assertEqual(best["away"], (Decimal("1.95"), "a"))
+def market(is_open):
+    return [{"providerMarket": "Winner", "open": is_open,
+             "bets": [{"name": "Home", "price": "1.80", "line": " "}]}]
 
-    def test_stale_quote_excluded(self):
-        self.put("a", "2.00", "2.00")
-        self.assertEqual(view(self.a, now=100)["sources"], [])
 
-    def test_late_update_rejected(self):
-        self.put("a", "2.00", "2.00", at=5)
-        self.assertFalse(self.put("a", "3.00", "1.50", at=4))
+class EngineTests(unittest.TestCase):
+    def test_duplicate_is_ignored(self):
+        e = Engine()
+        m = msg("21:00:00", score(1, 0))
+        self.assertEqual(e.apply_batch([m, m], 1)["duplicate"], 1)
 
-    def test_suspension_removes_source(self):
-        self.put("a", "2.00", "2.00")
-        self.put("a", "2.00", "2.00", at=2, is_open=False)
-        self.assertEqual(view(self.a)["best"], {})
+    def test_older_message_cannot_overwrite(self):
+        e = Engine()
+        e.apply_batch([msg("21:10:00", score(2, 0))], 1)
+        self.assertEqual(e.apply_batch([msg("21:05:00", score(1, 0))], 2)["stale"], 1)
+        self.assertEqual(e.state(1, "demo")["score"], [2, 0])
 
-    def test_invalid_price(self):
-        for bad in ("1.00", "NaN", "-2"):
-            with self.assertRaises((ValueError, ArithmeticError)):
-                self.put("a", bad, "2.00")
+    def test_odds_message_keeps_score(self):
+        e = Engine()
+        e.apply_batch([msg("21:00:00", score(1, 0)),
+                       msg("21:01:00", markets=market(True))], 1)
+        state = e.state(1, "demo")
+        self.assertEqual(state["score"], [1, 0])
+        self.assertEqual(state["markets"]["Winner"], {"Home|": "1.80"})
 
-    def test_margin_and_fair_probability(self):
-        self.put("a", "1.90", "1.90")
-        v = view(self.a)
-        self.assertAlmostEqual(float(v["margins"]["a"]), 0.0526, places=4)
-        self.assertEqual(v["fair"]["home"], v["fair"]["away"])
+    def test_closed_market_clears_prices(self):
+        e = Engine()
+        e.apply_batch([msg("21:00:00", markets=market(True)),
+                       msg("21:01:00", markets=market(False))], 1)
+        self.assertEqual(e.state(1, "demo")["markets"]["Winner"], {})
 
-    def test_incomplete_market_has_no_fair_price(self):
-        self.a.update("a", 1, "Winner", "", {"Home": "2.00"}, 1)
-        self.assertIsNone(view(self.a)["fair"])
+    def test_correction_is_applied_and_flagged(self):
+        e = Engine()
+        e.apply_batch([msg("21:00:00", score(2, 0)), msg("21:01:00", score(1, 0))], 1)
+        self.assertEqual(e.state(1, "demo")["score"], [1, 0])
+        self.assertEqual(e.db.execute("SELECT COUNT(*) FROM anomaly").fetchone()[0], 1)
 
-    def test_outlier_flagged(self):
-        for source, home in (("a", "2.00"), ("b", "2.02"), ("c", "3.00")):
-            self.put(source, home, "1.80")
-        self.assertEqual(view(self.a)["outliers"], [("c", "home", Decimal("3.00"))])
+    def test_bad_message_is_quarantined(self):
+        e = Engine()
+        stats = e.apply_batch([{"data": {}}, None, msg("21:00:00", score(1, 1))], 3)
+        self.assertEqual((stats["quarantined"], stats["applied"]), (2, 1))
 
-    def test_message_adapter_and_close(self):
-        def message(is_open, bets):
-            return {"data": {"orbistatsId": 1, "markets": [
-                {"providerMarket": "Winner", "open": is_open, "bets": bets}]}}
-        bets = [{"name": n, "price": "1.90", "line": " "} for n in OUT]
-        ingest_message(self.a, "a", message(True, bets), 1)
-        self.assertEqual(view(self.a)["sources"], ["a"])
-        ingest_message(self.a, "a", message(False, []), 2)
-        self.assertEqual(view(self.a)["sources"], [])
+    def test_cursor_and_state_survive_restart(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "s.db")
+            first = Engine(path)
+            first.apply_batch([msg("21:00:00", score(1, 0))], 42)
+            first.db.close()
+            second = Engine(path)
+            self.assertEqual(second.cursor, 42)
+            self.assertEqual(second.state(1, "demo")["score"], [1, 0])
+            second.db.close()
+
+    def test_failed_batch_rolls_back(self):
+        e = Engine()
+        with self.assertRaises(TypeError):
+            e.apply_batch([msg("21:00:00", score(1, 0))], object())  # cursor not serialisable
+        self.assertEqual(e.cursor, 0)
+        self.assertIsNone(e.state(1, "demo"))
 
 
 if __name__ == "__main__":
