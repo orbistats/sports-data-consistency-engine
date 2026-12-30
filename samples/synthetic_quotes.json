@@ -1,0 +1,5 @@
+[
+  {"source": "book-a", "at": 100, "prices": {"Home": "2.10", "Draw": "3.40", "Away": "3.60"}},
+  {"source": "book-b", "at": 101, "prices": {"Home": "2.05", "Draw": "3.50", "Away": "3.75"}},
+  {"source": "book-c", "at": 40, "prices": {"Home": "2.60", "Draw": "3.30", "Away": "3.20"}}
+]
